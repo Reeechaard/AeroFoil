@@ -63,11 +63,27 @@ def download_from_remote_zip(rzf, path, store_path):
                 raise ValueError(f'Truncated TitleDB file: {compressed_path}')
 
 
-def is_titledb_update_available(rzf):
+def _read_local_build_time():
+    try:
+        with open(os.path.join(TITLEDB_DIR, '.latest_built'), 'r', encoding='utf-8') as f:
+            return tuple(int(part) for part in f.read().split())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_local_build_time(build_time):
+    if not build_time:
+        return
+    with open(os.path.join(TITLEDB_DIR, '.latest_built'), 'w', encoding='utf-8') as f:
+        f.write(' '.join(str(part) for part in build_time))
+
+
+def is_titledb_update_available(rzf, infos=None):
     update_available = False
     local_commit_file = os.path.join(TITLEDB_DIR, '.latest')
-    remote_latest_commit_file = [ f.filename for f in rzf.infolist() if 'latest_' in f.filename ][0]
-    latest_remote_commit = remote_latest_commit_file.split('_')[-1]
+    remote_latest_info = [ f for f in (infos if infos is not None else rzf.infolist()) if 'latest_' in f.filename ][0]
+    latest_remote_commit = remote_latest_info.filename.split('_')[-1]
+    remote_build_time = tuple(getattr(remote_latest_info, 'date_time', None) or ()) or None
 
     if not os.path.isfile(local_commit_file):
         logger.info('Retrieving titledb for the first time...')
@@ -80,10 +96,15 @@ def is_titledb_update_available(rzf):
             logger.info(f'Titledb already up to date, commit: {current_commit}')
             update_available = False
         else:
+            # The artefacts link can serve an older build than the one installed.
+            local_build_time = _read_local_build_time()
+            if remote_build_time and local_build_time and remote_build_time < local_build_time:
+                logger.info(f'Skipping older TitleDB build {latest_remote_commit}, keeping commit: {current_commit}')
+                return False, current_commit, local_build_time
             logger.info(f'Titledb update available, current commit: {current_commit}, latest commit: {latest_remote_commit}')
             update_available = True
     
-    return update_available, latest_remote_commit
+    return update_available, latest_remote_commit, remote_build_time
 
 
 def _write_latest_commit(latest_remote_commit):
@@ -200,17 +221,18 @@ def update_titledb_files(app_settings):
             raise ValueError("No response received for TitleDB artefacts")
         direct_url = r.headers.get('Location') if (300 <= r.status_code < 400) else str(TITLEDB_ARTEFACTS_URL)
         rzf = unzip_http.RemoteZipFile(direct_url)
+        remote_infos = rzf.infolist()
         # Selection uses local JSON names regardless of the archive's encoding.
         remote_files = {
             info.filename[:-4] if info.filename.endswith('.json.zst') else info.filename
-            for info in rzf.infolist()
+            for info in remote_infos
         }
     except Exception as e:
         logger.error(f'Failed to fetch TitleDB artefacts: {e}')
         raise
     
     english_titles_files = get_preferred_english_titles_files(app_settings, available_files=remote_files)
-    update_available, latest_remote_commit = is_titledb_update_available(rzf)
+    update_available, latest_remote_commit, remote_build_time = is_titledb_update_available(rzf, remote_infos)
     if update_available:
         files_to_update = TITLEDB_DEFAULT_FILES + [region_titles_file] + english_titles_files
         old_region_titles_files = [f for f in os.listdir(TITLEDB_DIR) if re.match(r"titles\.[A-Z]{2}\.[a-z]{2}\.json", f) and f not in files_to_update]
@@ -251,6 +273,9 @@ def update_titledb_files(app_settings):
 
     if update_available:
         _write_latest_commit(latest_remote_commit)
+        _write_local_build_time(remote_build_time)
+    elif latest_remote_commit and _read_local_build_time() is None:
+        _write_local_build_time(remote_build_time)
     from app.metadata_sources import update_titledb_source_status
     update_titledb_source_status(latest_remote_commit, TITLEDB_DIR)
 

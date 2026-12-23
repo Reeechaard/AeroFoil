@@ -56,11 +56,17 @@ class TitleDBResilienceTests(unittest.TestCase):
             self._filenames = list(filenames)
 
         class _Info:
-            def __init__(self, filename):
+            def __init__(self, filename, date_time=None):
                 self.filename = filename
+                if date_time is not None:
+                    self.date_time = date_time
 
         def infolist(self):
-            return [TitleDBResilienceTests._FakeRemoteZip._Info(name) for name in self._filenames]
+            return [
+                TitleDBResilienceTests._FakeRemoteZip._Info(*name) if isinstance(name, tuple)
+                else TitleDBResilienceTests._FakeRemoteZip._Info(name)
+                for name in self._filenames
+            ]
 
     def _patch_titles_env(self):
         stack = ExitStack()
@@ -290,6 +296,60 @@ class TitleDBResilienceTests(unittest.TestCase):
             titledb.update_titledb_files(self.settings)
 
         mocked_download.assert_called_once_with(fake_zip, ["cnmts-fixed.json"])
+
+    def _run_update_against_build(self, local_commit, local_built, remote_commit, remote_built):
+        files = ["cnmts.json", "titles.US.en.json", "versions.json", "languages.json"]
+        for name in files:
+            with open(os.path.join(self.titledb_dir, name), "w", encoding="utf-8") as fp:
+                fp.write("{}")
+        with open(os.path.join(self.titledb_dir, "versions.txt"), "w", encoding="utf-8") as fp:
+            fp.write("0100000000001000|ignored|0\n")
+        with open(os.path.join(self.titledb_dir, ".latest"), "w", encoding="utf-8") as fp:
+            fp.write(local_commit)
+        if local_built:
+            with open(os.path.join(self.titledb_dir, ".latest_built"), "w", encoding="utf-8") as fp:
+                fp.write(" ".join(str(part) for part in local_built))
+        fake_zip = self._FakeRemoteZip([(f"latest_{remote_commit}", remote_built), "versions.txt"] + files)
+
+        with patch.object(titledb, "TITLEDB_DIR", self.titledb_dir), \
+            patch.object(titledb, "APP_DIR", self.tmp_root), \
+            patch.object(titledb, "TITLEDB_ARTEFACTS_URL", "https://example.invalid/titledb.zip"), \
+            patch("app.titledb._get_with_retry", return_value=types.SimpleNamespace(status_code=302, headers={"Location": "https://example.invalid/direct.zip"})), \
+            patch("app.titledb.unzip_http.RemoteZipFile", return_value=fake_zip), \
+            patch("app.titledb.download_titledb_files") as mocked_download, \
+            patch("app.metadata_sources.update_titledb_source_status") as mocked_status:
+            titledb.update_titledb_files(self.settings)
+
+        with open(os.path.join(self.titledb_dir, ".latest"), encoding="utf-8") as fp:
+            commit = fp.read()
+        with open(os.path.join(self.titledb_dir, ".latest_built"), encoding="utf-8") as fp:
+            built = fp.read()
+        return mocked_download, mocked_status, commit, built
+
+    def test_update_titledb_files_skips_older_build(self):
+        download, status, commit, built = self._run_update_against_build(
+            "new123", (2026, 12, 22, 21, 14, 0), "old123", (2026, 12, 15, 18, 4, 0))
+
+        download.assert_not_called()
+        status.assert_called_once_with("new123", self.titledb_dir)
+        self.assertEqual(commit, "new123")
+        self.assertEqual(built, "2026 12 22 21 14 0")
+
+    def test_update_titledb_files_takes_newer_build_and_records_its_time(self):
+        download, _, commit, built = self._run_update_against_build(
+            "old123", (2026, 12, 15, 18, 4, 0), "new123", (2026, 12, 22, 21, 14, 0))
+
+        download.assert_called_once()
+        self.assertEqual(commit, "new123")
+        self.assertEqual(built, "2026 12 22 21 14 0")
+
+    def test_update_titledb_files_records_build_time_when_up_to_date(self):
+        download, _, commit, built = self._run_update_against_build(
+            "same123", None, "same123", (2026, 12, 22, 21, 14, 0))
+
+        download.assert_not_called()
+        self.assertEqual(commit, "same123")
+        self.assertEqual(built, "2026 12 22 21 14 0")
 
     def test_update_titledb_files_downloads_english_title_sources_when_enabled(self):
         latest_marker = "latest_example123"
